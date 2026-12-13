@@ -16,13 +16,15 @@ The protocol (film/main.js record()):
     POST /audio              the score as a 16-bit WAV, saved as out/audio.wav
     POST /end                close the video, then mux video + audio (AAC 192k) into out/stillrain.mp4
 It also serves the project folder over plain GET, so the page and the server share one origin (the page's POSTs need that).
-It listens on 127.0.0.1 only.
+It listens on 127.0.0.1 only, and takes POSTs only from the page it serves itself (Host and Origin are checked),
+so another web page open in the browser cannot write into a recording.
 """
 import http.server, os, subprocess, sys, urllib.parse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "out")
 state = {}   # the recording in progress: size, fps, frame count and the ffmpeg process
+MAX_AUDIO = 1 << 30   # largest /audio body taken (1 GiB; the whole score as a 48 kHz WAV is far below this)
 
 
 class H(http.server.SimpleHTTPRequestHandler):
@@ -36,9 +38,23 @@ class H(http.server.SimpleHTTPRequestHandler):
         if "/frame" not in self.path:
             sys.stderr.write("%s\n" % (fmt % args))
 
-    def body(self):
-        """The request body, read in full (a 1080p frame is about 8 MB and arrives in pieces)."""
+    def own_page(self):
+        """True for a request from the page this server serves: Host is this server, and so is Origin when sent."""
+        port = self.server.server_address[1]
+        hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        origin = self.headers.get("Origin")
+        return self.headers.get("Host") in hosts and (origin is None or origin in {f"http://{h}" for h in hosts})
+
+    def refuse(self, code, msg):
+        """Answer with an error and drop the connection (the body was not read)."""
+        self.close_connection = True
+        self.send_error(code, msg)
+
+    def body(self, limit):
+        """The request body, read in full (a 1080p frame is about 8 MB and arrives in pieces); None if longer than limit."""
         n = int(self.headers.get("Content-Length", 0))
+        if n < 0 or n > limit:
+            return None
         buf = bytearray(n)
         view, got = memoryview(buf), 0
         while got < n:
@@ -57,6 +73,8 @@ class H(http.server.SimpleHTTPRequestHandler):
 
     def do_POST(self):
         """One branch per step of the protocol in the module docstring."""
+        if not self.own_page():
+            return self.refuse(403, "not from this page")
         u = urllib.parse.urlparse(self.path)
         q = dict(urllib.parse.parse_qsl(u.query))
         if u.path == "/begin":
@@ -70,16 +88,18 @@ class H(http.server.SimpleHTTPRequestHandler):
                  os.path.join(OUT, "video.mp4")], stdin=subprocess.PIPE)
             return self.ok()
         if u.path == "/frame":
-            data = self.body()
-            if len(data) != state["w"] * state["h"] * 4:
-                self.send_error(400, "frame size")
-                return
+            data = self.body(state["w"] * state["h"] * 4)
+            if data is None or len(data) != state["w"] * state["h"] * 4:
+                return self.refuse(400, "frame size")
             state["ff"].stdin.write(data)
             state["n"] += 1
             return self.ok()
         if u.path == "/audio":
+            data = self.body(MAX_AUDIO)
+            if data is None:
+                return self.refuse(413, "audio too large")
             with open(os.path.join(OUT, "audio.wav"), "wb") as f:
-                f.write(self.body())
+                f.write(data)
             return self.ok()
         if u.path == "/end":
             ff = state["ff"]
